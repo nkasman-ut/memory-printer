@@ -10,7 +10,8 @@
     <main class="shell">
       <section class="interview" aria-live="polite">
         <div class="prompt-stack">
-          <h1 id="questionText">Think of a memory you wish you had a photograph of. Where were you?</h1>
+          <h1 id="questionText">Describe a fond memory.
+Where were you? Who were you with?</h1>
         </div>
 
         <form id="answerForm" class="answer-form">
@@ -44,11 +45,10 @@
           <p class="instruction-helper" id="instructionHelper">Press your eye to the peephole when you're ready.</p>
         </div>
 
-        <div id="memoryProgress" class="memory-progress" hidden>
-          <div class="progress-bar-track">
-            <div id="progressFill" class="progress-bar-fill"></div>
-          </div>
-          <p id="progressLabel" class="progress-label"></p>
+        <div id="dustFrame" class="dust-frame" hidden>
+
+          <canvas id="dustCanvas" role="img" aria-label="Your words, dissolving while your memory is made"></canvas>
+
         </div>
 
         <div id="einkPreview" class="eink-preview" hidden>

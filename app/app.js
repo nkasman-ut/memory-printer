@@ -1,6 +1,6 @@
 const defaultQuestions = [
   {
-    text: "Describe a fond memory. Where were you? Who were you with?",
+    text: "Describe a fond memory.\nWhere were you? Who were you with?",
     helper: "Name the place in your own way: a room, a street, a season, a kind of light."
   },
   {
@@ -35,9 +35,8 @@ const einkPreview = document.querySelector("#einkPreview");
 const einkImage = document.querySelector("#einkImage");
 const printButton = document.querySelector("#printButton");
 
-const memoryProgress = document.querySelector("#memoryProgress");
-const progressFill = document.querySelector("#progressFill");
-const progressLabel = document.querySelector("#progressLabel");
+const dustFrame = document.querySelector("#dustFrame");
+const dustCanvas = document.querySelector("#dustCanvas");
 const resetButton = document.querySelector("#resetButton");
 const interview = document.querySelector(".interview");
 const voiceInput = document.querySelector("#voiceInput");
@@ -143,7 +142,14 @@ function resetVoiceState() {
 function renderQuestion() {
   const question = questions[state.step];
   const isMulti = question.type === "multi";
-  questionText.textContent = question.text;
+  // Each "\n"-separated part is its own line, balanced on its own when it wraps.
+  // The space between lines keeps screen readers from running sentences together.
+  questionText.replaceChildren(...question.text.split("\n").flatMap((part, i) => {
+    const line = document.createElement("span");
+    line.className = "question-line";
+    line.textContent = part;
+    return i === 0 ? [line] : [document.createTextNode(" "), line];
+  }));
   feelingOptions.hidden = !isMulti;
   backButton.disabled = state.step === 0;
   nextButton.textContent = state.step === questions.length - 1 ? "make it →" : "next →";
@@ -192,45 +198,13 @@ function collectPayload() {
   };
 }
 
-const POETIC_LABELS = [
-  "gathering light...",
-  "finding the edges...",
-  "developing...",
-  "surfacing...",
-  "almost there...",
-  "one more moment...",
-];
-
-function startProgressBar(durationMs) {
-  memoryProgress.hidden = false;
-  progressFill.style.width = "0%";
-  progressLabel.textContent = POETIC_LABELS[0];
-
-  const start = Date.now();
-  const labelInterval = durationMs / POETIC_LABELS.length;
-  let labelIndex = 0;
-  let raf;
-
-  function tick() {
-    const elapsed = Date.now() - start;
-    const pct = Math.min(100, (elapsed / durationMs) * 100);
-    progressFill.style.width = pct + "%";
-
-    const newIndex = Math.min(POETIC_LABELS.length - 1, Math.floor(elapsed / labelInterval));
-    if (newIndex !== labelIndex) {
-      labelIndex = newIndex;
-      progressLabel.textContent = POETIC_LABELS[labelIndex];
-    }
-
-    if (elapsed < durationMs) {
-      raf = requestAnimationFrame(tick);
-    }
-  }
-  raf = requestAnimationFrame(tick);
-  return () => { cancelAnimationFrame(raf); memoryProgress.hidden = true; };
-}
+// Bumped on every new memory and on "begin again", so a reply that arrives for an
+// abandoned run is ignored instead of taking over the screen.
+let generationRun = 0;
+let activeLoader = null;
 
 async function generateMemory() {
+  const run = ++generationRun;
   interview.hidden = true;
   resultPanel.hidden = false;
   generationState.textContent = "Creating your memory";
@@ -239,8 +213,9 @@ async function generateMemory() {
   instructionHelper.textContent = "";
   printButton.hidden = true;
   einkPreview.hidden = true;
-
-  const stopProgress = startProgressBar(35000);
+  dustFrame.hidden = false;
+  activeLoader?.stop();
+  const loader = activeLoader = startDustLoader(memoryWords());
 
   try {
     const response = await fetch("/api/memories", {
@@ -250,14 +225,19 @@ async function generateMemory() {
     });
 
     const result = await response.json();
+    if (run !== generationRun) return;
 
     if (!response.ok) {
       throw new Error(result?.detail || result?.error || "The memory could not be made yet.");
     }
 
-    // Wait for ESP32 to poll (up to 5s) + e-ink refresh (~1.5s)
-    await new Promise(r => setTimeout(r, 7000));
-    stopProgress();
+    // While the ESP32 polls (up to 5s) and the e-ink refreshes (~1.5s), the dust on
+    // screen drifts away: the memory leaves the laptop for the box.
+    await Promise.all([new Promise(r => setTimeout(r, 7000)), loader.fadeAway()]);
+    if (run !== generationRun) return;
+    loader.stop();
+    activeLoader = null;
+    dustFrame.hidden = true;
 
     generationState.textContent = "Ready";
     instructionKicker.textContent = "Your memory is ready";
@@ -265,7 +245,10 @@ async function generateMemory() {
     instructionHelper.textContent = "";
     printButton.hidden = false;
   } catch (error) {
-    stopProgress();
+    if (run !== generationRun) return;
+    loader.stop();
+    activeLoader = null;
+    dustFrame.hidden = true;
     generationState.textContent = "Something went wrong";
     instructionKicker.textContent = "";
     instructionText.innerHTML = "";
@@ -333,7 +316,169 @@ backButton.addEventListener("click", () => {
   renderQuestion();
 });
 
+// ---- Loading: words to dust ----
+// While the memory is made, the visitor's own words appear in the frame one at a
+// time, come apart into dither dots, and drift down as dust that slowly fades.
+// Everything steps at a stop-motion 3 fps. When the memory is ready the dust
+// drifts away to an empty frame while the box's e-ink screen updates.
+// (Same loader as the portfolio's web version, shaped like the 400x300 e-ink screen.)
+
+const DUST_MS = 300;                    // one stop-motion beat
+const DUST_W = 480, DUST_H = 360;       // canvas px, 4:3 like the e-ink screen
+const DOT = 4;                          // canvas px per dot
+const GRID_W = DUST_W / DOT, GRID_H = DUST_H / DOT;
+const INK = "#141414";
+const reduceMotionLoader = window.matchMedia("(prefers-reduced-motion: reduce)");
+const STOP_WORDS = new Set(("the and was were with that this there then them they their our ours " +
+  "for from into onto over under about just very really some any all its it's i'm i've " +
+  "you your yours she her hers him his who what when where which while would could should " +
+  "had has have been being are not but out off one two too also only like felt feel").split(" "));
+const FALLBACK_WORDS = ["light", "a window", "someone", "warmth", "late afternoon", "a voice"];
+
+// Distinct, meaningful words from the visitor's answers, in the order they wrote them.
+function memoryWords() {
+  const text = collectPayload().answers.map((a) => a.answer).join(" ").toLowerCase();
+  const words = text.replace(/[^\p{L}\p{N}'\s-]/gu, " ").split(/\s+/)
+    .map((w) => w.replace(/^['-]+|['-]+$/g, ""))
+    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
+  const unique = [...new Set(words)].slice(0, 14);
+  return unique.length >= 3 ? unique : [...unique, ...FALLBACK_WORDS].slice(0, 6);
+}
+
+// The word drawn in the pixel font, sampled onto the dot grid.
+function wordDots(word) {
+  const c = document.createElement("canvas");
+  c.width = DUST_W;
+  c.height = DUST_H;
+  const ctx = c.getContext("2d");
+  let size = 104;
+  const setFont = () => { ctx.font = `${size}px GothicPixel, serif`; };
+  setFont();
+  while (ctx.measureText(word).width > DUST_W * 0.82 && size > 40) { size -= 8; setFont(); }
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(word, DUST_W / 2, DUST_H * 0.42);
+  const { data } = ctx.getImageData(0, 0, DUST_W, DUST_H);
+  // A dot is on if the letter covers enough of it; the pixel font's strokes are thin,
+  // so sampling only the dot's center would leave a faint dotted outline.
+  const dots = [];
+  for (let gy = 0; gy < GRID_H; gy++) {
+    for (let gx = 0; gx < GRID_W; gx++) {
+      let ink = 0;
+      for (let y = gy * DOT; y < (gy + 1) * DOT; y++) {
+        for (let x = gx * DOT; x < (gx + 1) * DOT; x++) ink += data[(y * DUST_W + x) * 4 + 3];
+      }
+      if (ink > 255 * DOT * DOT * 0.2) dots.push({ x: gx, y: gy });
+    }
+  }
+  return dots;
+}
+
+const rand = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+
+function startDustLoader(words) {
+  dustCanvas.width = DUST_W;
+  dustCanvas.height = DUST_H;
+  const ctx = dustCanvas.getContext("2d");
+  const dust = new Uint8Array(GRID_W * GRID_H);   // beats of life left per dot; 0 = empty
+  let particles = [];
+  let step = 0;
+  let wordIndex = 0;
+  let nextWordAt = 1;
+  let spawning = true;
+  let timer = 0;
+  let fontReady = false;
+  let onEmpty = null;
+  document.fonts.load("104px GothicPixel").finally(() => { fontReady = true; });
+
+  const settle = (x, y, life) => {
+    if (x < 0 || y < 0 || x >= GRID_W || y >= GRID_H) return;
+    dust[y * GRID_W + x] = Math.max(dust[y * GRID_W + x], life);
+  };
+
+  const spawnWord = () => {
+    const word = words[wordIndex++ % words.length];
+    for (const d of wordDots(word)) {
+      particles.push({
+        x: d.x, y: d.y,
+        showAt: step + rand(0, 2),            // letters assemble over a few beats
+        fallAt: step + rand(5, 8),            // hold, then come apart
+        landAt: 0,
+        vx: 0, vy: 0,
+      });
+    }
+  };
+
+  const draw = () => {
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, DUST_W, DUST_H);
+    ctx.fillStyle = INK;
+    for (let i = 0; i < dust.length; i++) {
+      const life = dust[i];
+      if (!life || (life < 4 && Math.random() < 0.4)) continue;   // thinning as it fades
+      ctx.fillRect((i % GRID_W) * DOT, Math.floor(i / GRID_W) * DOT, DOT, DOT);
+    }
+    for (const p of particles) {
+      if (step >= p.showAt) ctx.fillRect(p.x * DOT, p.y * DOT, DOT, DOT);
+    }
+  };
+
+  const tick = () => {
+    step++;
+    if (spawning && fontReady && step >= nextWordAt) { spawnWord(); nextWordAt = step + 10; }
+
+    // Dust fades; a little new dust keeps the frame breathing even between words.
+    for (let i = 0; i < dust.length; i++) if (dust[i]) dust[i]--;
+    const ambient = spawning ? Math.min(50, 8 + step * 2) : 0;
+    for (let i = 0; i < ambient; i++) settle(rand(0, GRID_W - 1), rand(0, GRID_H - 1), rand(3, 10));
+
+    // Letters come apart: once fading away, everything still standing lets go too.
+    particles = particles.filter((p) => {
+      if (spawning && step < p.fallAt) {
+        if (step >= p.showAt && Math.random() < 0.06) { p.x += rand(-1, 1); }   // stop-motion boil
+        return true;
+      }
+      if (!p.landAt) { p.landAt = step + rand(1, 4); p.vx = rand(-2, 2); p.vy = rand(1, 4); }
+      p.x += p.vx + rand(-1, 1);
+      p.y += p.vy;
+      if (step >= p.landAt) { settle(p.x, p.y, spawning ? rand(8, 22) : rand(3, 8)); return false; }
+      return true;
+    });
+
+    draw();
+    if (onEmpty && !particles.length && !dust.some(Boolean)) { onEmpty(); onEmpty = null; }
+  };
+
+  if (reduceMotionLoader.matches) {
+    // A still: the first word, quietly, with no movement.
+    document.fonts.load("104px GothicPixel").finally(() => {
+      for (const d of wordDots(words[0])) settle(d.x, d.y, 1);
+      draw();
+    });
+  } else {
+    draw();
+    timer = setInterval(tick, DUST_MS);
+  }
+
+  return {
+    stop() {
+      clearInterval(timer);
+      ctx.clearRect(0, 0, DUST_W, DUST_H);
+    },
+    // Stop adding words and let everything fall and fade to an empty frame.
+    fadeAway() {
+      if (reduceMotionLoader.matches) return Promise.resolve();
+      spawning = false;
+      return new Promise((resolve) => { onEmpty = resolve; });
+    },
+  };
+}
+
 resetButton.addEventListener("click", () => {
+  generationRun++;
+  activeLoader?.stop();
+  activeLoader = null;
+  dustFrame.hidden = true;
   state.step = 0;
   state.answers = questions.map((question) => question.type === "multi" ? [] : "");
   questions = defaultQuestions.map(q => ({ ...q }));
@@ -365,7 +510,7 @@ printButton.addEventListener("click", async () => {
 (function () {
   const blobs = [
     { color: '95,100%,74%', ox: 0.40, oy: 0.20, fx: 0.00028, fy: 0.00021, phase: 0.0, amp: 0.38 },
-    { color: '120,36%,43%', ox: 0.80, oy: 0.05, fx: 0.00019, fy: 0.00030, phase: 1.3, amp: 0.40 },
+    { color: '120,40%,62%', ox: 0.80, oy: 0.05, fx: 0.00019, fy: 0.00030, phase: 1.3, amp: 0.40 },
     { color: '193,100%,74%',ox: 0.05, oy: 0.50, fx: 0.00035, fy: 0.00017, phase: 2.6, amp: 0.36 },
     { color: '127,64%,71%', ox: 0.75, oy: 0.55, fx: 0.00024, fy: 0.00027, phase: 0.8, amp: 0.38 },
     { color: '130,0%,100%', ox: 0.05, oy: 0.90, fx: 0.00015, fy: 0.00023, phase: 4.1, amp: 0.42 },
@@ -374,7 +519,8 @@ printButton.addEventListener("click", async () => {
   ];
 
   let t = 0;
-  const SPEED = 0.8; // 1 = original drift speed; 0.8 = 20% slower
+  const SPEED = 0.4; // 1 = original drift speed; 0.4 = 60% slower
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   function tick() {
     t += SPEED;
@@ -384,9 +530,11 @@ printButton.addEventListener("click", async () => {
       return `radial-gradient(at ${x}% ${y}%, hsla(${b.color},1) 0px, transparent 50%)`;
     });
     document.body.style.backgroundImage = stops.join(',');
-    requestAnimationFrame(tick);
+    // Reduced motion: paint the gradient once and hold it still.
+    if (!reduceMotion.matches) requestAnimationFrame(tick);
   }
   tick();
+  reduceMotion.addEventListener('change', () => { if (!reduceMotion.matches) tick(); });
 })();
 
 // Cursor sparkle effect
