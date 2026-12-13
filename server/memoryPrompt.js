@@ -42,32 +42,33 @@ export const STYLE_PRESETS = {
   bitmap: `1-bit dithered bitmap art. Grayscale tones are rendered entirely through dithering patterns — checkerboard grids, ordered dot matrices, and pixel-level noise that simulate shading without any true gray. Dark areas are dense black pixel clusters, light areas are sparse. Transitions between tones show visible dither patterns: checkerboard, Bayer matrix, or ordered halftone dots. Think Dither Boy, early Macintosh dithering, or CRT-era computer graphics. Black background preferred — subjects emerge in white/light dithered pixels from the dark ground. Moody, textured, atmospheric.`,
 };
 
-const SHARED_RULES = `No faces, no detailed figures, no text, no color. Black and white only. The image will be displayed on a 400x300 pixel e-ink screen.`;
+const SHARED_RULES = `No faces, no text, no numbers, no color. Black and white only.`;
 
-const PANEL_LAYOUT = (place, detail, surroundings) => `
-Memory content:
-- Place: ${place}
-- A vivid detail from the memory: ${detail}
-- The surrounding environment: ${surroundings}
-
-Panel layout:
-- Panel 1 (left): the place itself — architecture, landscape, light, the room or space as it felt
-- Panel 2 (right): a close detail or texture from the memory — an object, a surface, a quality of light
-
-Both panels must be fully visible and completely contained within the frame. Each panel is 200x300 pixels. Together they fill the full 400x300 display — no white border, no margin, no overflow, nothing cropped. No text. Exactly 2 panels, both complete.
-`.trim();
-
+// The sheet is cut into a 3x2 grid of square frames, each cropped to the e-ink
+// screen's 4:3 shape, and played forward then backward (1-6-1) on the box.
+// Same prompt as the web version (natkasman.com/memory-printer).
 export function buildGenerationPrompt(memory, style = "dithered") {
   const { place, detail, surroundings } = memory.source;
   const styleDesc = STYLE_PRESETS[style] || STYLE_PRESETS.dithered;
 
-  return `A wide horizontal rectangular panel divided into exactly 2 equal panels side by side. Landscape orientation.
+  return `A stop-motion animation sprite sheet: exactly 6 consecutive frames of one short movement, arranged in a grid of 3 columns and 2 rows, read left to right, then top to bottom. Landscape sheet, every frame an equal square.
 
-Style: ${styleDesc}
+Style: ${styleDesc} Handmade stop-motion feel.
 
 ${SHARED_RULES}
 
-${PANEL_LAYOUT(place, detail, surroundings)}`.trim();
+Memory content:
+- Place: ${place}
+- The detail to animate: ${detail}
+- The surrounding environment: ${surroundings}
+
+Animation:
+- Every frame is the same close-up of the detail, from the exact same fixed camera position, framing and lighting. The place and surroundings appear only as background, light and texture behind it.
+- Only the moving part changes between frames. Choose the gentlest motion that naturally belongs to the detail: hands working, steam rising, light flickering, fabric stirring, water rippling, leaves moving.
+- Frames 1 to 6 advance one continuous motion in small, even steps, so that playing them forward and then backward makes a smooth loop.
+- Keep the moving detail in the middle of each frame; the top and bottom edges may be cropped.
+
+Layout: all 6 frames fill the sheet edge to edge. No gutters, no borders, no dividing lines, no margins, no frame numbers, no captions. Exactly 6 frames, all complete, nothing cropped.`;
 }
 
 // Fixed sample memory used for style testing in the controller

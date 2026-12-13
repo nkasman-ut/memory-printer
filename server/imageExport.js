@@ -10,9 +10,11 @@ export const DEFAULT_PIXEL_SIZE = 1; // 1 = full resolution, 2+ = chunkier pixel
 
 async function toGrayscale(pngBuffer, w, h) {
   return sharp(pngBuffer)
+    .flatten({ background: "#ffffff" })
     .resize(w, h, { fit: "fill", kernel: "lanczos3" })
     .greyscale()
     .normalize()
+    .extractChannel(0)
     .raw()
     .toBuffer();
 }
@@ -78,4 +80,64 @@ export async function exportForEink(pngBuffer, outputDir, opts = {}) {
   const packed = pack1bit(pixels);
   await writeFile(join(outputDir, "latest-eink.bin"), packed);
   return packed;
+}
+
+// ---- Flipbook frames ----
+// The generated sheet is a 3x2 grid of square stop-motion frames. Each frame is
+// trimmed a little (the model sometimes leaves hairlines between cells), laid on
+// white (the image comes back slightly translucent), cropped to the screen's 4:3
+// shape around its middle, and dithered once. No contrast stretch: the model has
+// already drawn it in dithered black and white, so the tones are kept as drawn.
+
+export const FRAME_COUNT = 6;
+const GRID_COLS = 3;
+const GRID_ROWS = 2;
+const CELL_INSET = 0.025;
+
+async function sheetFrame(pngBuffer, index, cellW, cellH) {
+  const inset = Math.round(cellW * CELL_INSET);
+  const side = Math.min(cellW, cellH) - 2 * inset;
+  const height = Math.round(side * EINK_H / EINK_W);
+  const left = (index % GRID_COLS) * cellW + inset;
+  const top = Math.floor(index / GRID_COLS) * cellH + inset + Math.round((side - height) / 2);
+  const gray = await sharp(pngBuffer)
+    .extract({ left, top, width: side, height })
+    .flatten({ background: "#ffffff" })
+    .greyscale()
+    .resize(EINK_W, EINK_H, { kernel: "lanczos3" })
+    .extractChannel(0)
+    .raw()
+    .toBuffer();
+  return floydSteinberg(gray, EINK_W, EINK_H);
+}
+
+async function sheetFrames(pngBuffer) {
+  const { width, height } = await sharp(pngBuffer).metadata();
+  const cellW = Math.floor(width / GRID_COLS);
+  const cellH = Math.floor(height / GRID_ROWS);
+  const frames = [];
+  for (let i = 0; i < FRAME_COUNT; i++) frames.push(await sheetFrame(pngBuffer, i, cellW, cellH));
+  return frames;
+}
+
+// latest-frames.bin: the six 1-bit frames back to back (6 x 15000 bytes).
+// latest-eink.bin keeps the first frame, for anything that wants a single still.
+export async function exportFramesForEink(pngBuffer, outputDir) {
+  const frames = await sheetFrames(pngBuffer);
+  const packed = frames.map(pack1bit);
+  await writeFile(join(outputDir, "latest-frames.bin"), Buffer.concat(packed));
+  await writeFile(join(outputDir, "latest-eink.bin"), packed[0]);
+  return frames.length;
+}
+
+// The six frames side by side as a PNG, to check what the box will show.
+export async function previewFramesForEink(pngBuffer) {
+  const frames = await sheetFrames(pngBuffer);
+  const composite = await Promise.all(frames.map(async (px, i) => ({
+    input: await sharp(px, { raw: { width: EINK_W, height: EINK_H, channels: 1 } }).png().toBuffer(),
+    left: (i % GRID_COLS) * (EINK_W + 8),
+    top: Math.floor(i / GRID_COLS) * (EINK_H + 8),
+  })));
+  return sharp({ create: { width: GRID_COLS * (EINK_W + 8) - 8, height: GRID_ROWS * (EINK_H + 8) - 8, channels: 3, background: "#999" } })
+    .composite(composite).png().toBuffer();
 }

@@ -3,8 +3,8 @@ import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildDraftMemory, buildGenerationPrompt, STYLE_PRESETS, TEST_MEMORY } from "./memoryPrompt.js";
-import { exportForEink, previewForEink } from "./imageExport.js";
-import { readdir } from "node:fs/promises";
+import { exportForEink, previewForEink, exportFramesForEink, previewFramesForEink } from "./imageExport.js";
+import { readdir, stat } from "node:fs/promises";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const root = normalize(join(__dirname, ".."));
@@ -121,9 +121,9 @@ async function createGeneratedMemory(payload) {
   console.log(`[memory] Saved to ${filePath}`);
 
   try {
-    await exportForEink(pngBuffer, outputDir, {});
-    await writeFile(join(outputDir, "latest.json"), JSON.stringify({ id: Math.floor(timestamp / 1000) }));
-    console.log("[memory] E-ink binary exported");
+    const frames = await exportFramesForEink(pngBuffer, outputDir);
+    await writeFile(join(outputDir, "latest.json"), JSON.stringify({ id: Math.floor(timestamp / 1000), frames }));
+    console.log(`[memory] E-ink flipbook exported (${frames} frames)`);
   } catch (err) {
     console.warn("[memory] E-ink export failed (non-fatal):", err.message);
   }
@@ -132,8 +132,15 @@ async function createGeneratedMemory(payload) {
     ...draft,
     mode: "generated",
     stripImageUrl: `/generated/${fileName}`,
-    alt: "Generated four-panel memory strip"
+    alt: "Generated stop-motion memory sheet"
   };
+}
+
+// PNGs in the output folder, oldest first, so .at(-1) is the newest.
+async function pngsByAge() {
+  const names = (await readdir(outputDir)).filter(f => f.endsWith(".png"));
+  const withTimes = await Promise.all(names.map(async (f) => [f, (await stat(join(outputDir, f))).mtimeMs]));
+  return withTimes.sort((a, b) => a[1] - b[1]).map(([f]) => f);
 }
 
 async function serveGenerated(request, response) {
@@ -188,7 +195,7 @@ const server = createServer(async (request, response) => {
           messages: [
             {
               role: "system",
-              content: `You are guiding a quiet, intimate interview for a memory exhibition. The goal is to gather just enough to generate a vertical four-panel woodcut or linocut illustration — high contrast, not overly detailed. Each panel needs something to work with: a place, a presence, a detail, a feeling.
+              content: `You are guiding a quiet, intimate interview for a memory exhibition. The goal is to gather just enough to make a short looping stop-motion animation of one close detail from the memory, in high-contrast black-and-white dither. It needs a place, one detail that could move (hands, steam, light, fabric, water), and what surrounds it.
 
 From the answers so far, deduce what you still need to know to make a compelling image. Only ask what is genuinely missing. If the next question is already answered, return null.
 
@@ -251,12 +258,30 @@ Reply with only the adapted question text, or the word null. Nothing else.`
         filePath = normalize(join(outputDir, fileParam));
         if (!filePath.startsWith(outputDir)) { response.writeHead(403); response.end("Forbidden"); return; }
       } else {
-        const files = (await readdir(outputDir)).filter(f => f.endsWith(".png")).sort();
+        const files = await pngsByAge();
         if (!files.length) { response.writeHead(404); response.end("No images yet"); return; }
         filePath = join(outputDir, files.at(-1));
       }
       const pngBuffer = await readFile(filePath);
       const preview = await previewForEink(pngBuffer, { pixelSize });
+      response.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
+      response.end(preview);
+      return;
+    }
+
+    if (request.method === "GET" && request.url?.startsWith("/api/eink-frames-preview")) {
+      const url = new URL(request.url, `http://${request.headers.host}`);
+      const fileParam = url.searchParams.get("file");
+      let filePath;
+      if (fileParam) {
+        filePath = normalize(join(outputDir, fileParam));
+        if (!filePath.startsWith(outputDir)) { response.writeHead(403); response.end("Forbidden"); return; }
+      } else {
+        const files = await pngsByAge();
+        if (!files.length) { response.writeHead(404); response.end("No images yet"); return; }
+        filePath = join(outputDir, files.at(-1));
+      }
+      const preview = await previewFramesForEink(await readFile(filePath));
       response.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
       response.end(preview);
       return;
@@ -270,7 +295,7 @@ Reply with only the adapted question text, or the word null. Nothing else.`
         filePath = normalize(join(outputDir, file));
         if (!filePath.startsWith(outputDir)) { sendJson(response, 403, { error: "Forbidden" }); return; }
       } else {
-        const files = (await readdir(outputDir)).filter(f => f.endsWith(".png")).sort();
+        const files = await pngsByAge();
         if (!files.length) { sendJson(response, 404, { error: "No images yet" }); return; }
         filePath = join(outputDir, files.at(-1));
       }

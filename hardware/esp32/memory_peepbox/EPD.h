@@ -25,6 +25,8 @@ void EPD_SetCursor(uint16_t xs, uint16_t ys);
 void EPD_Display(const uint8_t *Image);
 void EPD_Display_Fast(const uint8_t *Image);
 void EPD_Display_Part(uint16_t x, uint16_t y, uint16_t sizex, uint16_t sizey, const uint8_t *Image);
+void EPD_WriteRAM(uint8_t ram, const uint8_t *Image);
+void EPD_Display_Part_Full(const uint8_t *Image);
 
 void EPD_Init(void);
 void EPD_Init_Fast(uint8_t mode);

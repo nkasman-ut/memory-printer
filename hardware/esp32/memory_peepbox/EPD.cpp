@@ -1,4 +1,5 @@
 #include "EPD.h"
+#include "soc/gpio_reg.h"
 
 void EPD_ReadBusy(void)
 {
@@ -241,5 +242,47 @@ void EPD_Display_Part(uint16_t x, uint16_t y, uint16_t sizex, uint16_t sizey, co
       EPD_WR_DATA8(Image[i + j * Width]);
     }
   }
+  EPD_Update_Part();
+}
+
+
+// Write a full-screen image into one of the panel's two RAMs without refreshing:
+// 0x24 is the image to show, 0x26 the previous one that a partial refresh compares
+// against. The 15000 data bytes go out through direct GPIO register writes with
+// chip-select held low, instead of a digitalWrite per bit, which is several times faster.
+void EPD_WriteRAM(uint8_t ram, const uint8_t *Image)
+{
+  const uint32_t count = (uint32_t)(EPD_W / 8) * EPD_H;
+  const uint32_t sck = 1UL << SCK;     // SCK and MOSI are below GPIO 32
+  const uint32_t mosi = 1UL << MOSI;
+  EPD_Address_Set(0, 0, EPD_W - 1, EPD_H - 1);
+  EPD_SetCursor(0, 0);
+  EPD_WR_REG(ram);
+  EPD_DC_Set();
+  EPD_CS_Clr();
+  for (uint32_t i = 0; i < count; i++)
+  {
+    uint8_t dat = Image[i];
+    for (uint8_t b = 0; b < 8; b++)
+    {
+      REG_WRITE(GPIO_OUT_W1TC_REG, sck);
+      REG_WRITE((dat & 0x80) ? GPIO_OUT_W1TS_REG : GPIO_OUT_W1TC_REG, mosi);
+      REG_WRITE(GPIO_OUT_W1TS_REG, sck);
+      dat <<= 1;
+    }
+  }
+  EPD_CS_Set();
+}
+
+// Partial refresh of the whole screen from a full image (same register setup as
+// EPD_Display_Part, with the fast RAM write).
+void EPD_Display_Part_Full(const uint8_t *Image)
+{
+  EPD_WR_REG(0x3C);
+  EPD_WR_DATA8(0x80);
+  EPD_WR_REG(0x21);
+  EPD_WR_DATA8(0x00);
+  EPD_WR_DATA8(0x00);
+  EPD_WriteRAM(0x24, Image);
   EPD_Update_Part();
 }
