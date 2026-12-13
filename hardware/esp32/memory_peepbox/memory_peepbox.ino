@@ -15,17 +15,36 @@
 
 // ── CONSTANTS ─────────────────────────────────────────────────────────────────
 
-static const int  BIN_SIZE         = EPD_W * EPD_H / 8;  // 15000 bytes
+static const int  BIN_SIZE         = EPD_W * EPD_H / 8;  // 15000 bytes per frame
 static const long POLL_INTERVAL_MS = 5000;
+
+// Flipbook: up to 6 frames, played forward then back (1-6-1) like the web version.
+// Each step is a partial refresh; a full refresh every CLEAN_EVERY steps clears the
+// faint ghosting partial refreshes leave. After PLAY_MS the box rests on frame 1,
+// so the panel isn't refreshing all day.
+static const int           MAX_FRAMES  = 6;
+static const uint8_t       PING_PONG[] = {0, 1, 2, 3, 4, 5, 4, 3, 2, 1};
+static const unsigned long FRAME_MS    = 300;              // target; the panel may be slower
+static const unsigned long PLAY_MS     = 3UL * 60 * 1000;  // loop for 3 minutes per memory
+static const int           CLEAN_EVERY = 40;
 
 // ── STATE ─────────────────────────────────────────────────────────────────────
 
 static long    lastSeenId = -1;
-static uint8_t pixelBuf[BIN_SIZE];
+static uint8_t frameBuf[MAX_FRAMES][BIN_SIZE];  // 90 KB
+static int     frameCount = 0;
+
+static bool          playing          = false;
+static unsigned long playStart        = 0;
+static unsigned long lastFrameAt      = 0;
+static unsigned long lastPollAt       = 0;
+static int           seqPos           = 0;
+static int           stepsSinceClean  = 0;
+static int           timedSteps       = 0;
 
 // ── HELPERS ───────────────────────────────────────────────────────────────────
 
-bool fetchStatus(long& outId) {
+bool fetchStatus(long& outId, int& outFrames) {
   HTTPClient http;
   http.begin(String(SERVER_BASE) + "/api/status");
   http.setTimeout(4000);
@@ -42,41 +61,98 @@ bool fetchStatus(long& outId) {
   if (err || doc["id"].isNull()) return false;
 
   outId = doc["id"].as<long>();
+  outFrames = doc["frames"] | 1;   // no "frames": a single still image
   return true;
 }
 
-bool fetchImage() {
+// Read `count` frames (count x 15000 bytes) from `path` into frameBuf.
+bool fetchFrames(const char* path, int count) {
   HTTPClient http;
-  http.begin(String(SERVER_BASE) + "/generated/latest-eink.bin");
+  http.begin(String(SERVER_BASE) + path);
   http.setTimeout(10000);
   int code = http.GET();
   if (code != 200) {
-    Serial.printf("[image] HTTP %d\n", code);
+    Serial.printf("[image] HTTP %d for %s\n", code, path);
     http.end();
     return false;
   }
 
+  const int expected = count * BIN_SIZE;
+  uint8_t* dest = &frameBuf[0][0];
   WiFiClient* stream = http.getStreamPtr();
   int received = 0;
-  unsigned long deadline = millis() + 8000;
-  while (received < BIN_SIZE && millis() < deadline) {
-    if (stream->available()) {
-      pixelBuf[received++] = stream->read();
+  unsigned long deadline = millis() + 15000;
+  while (received < expected && millis() < deadline) {
+    int ready = stream->available();
+    if (ready > 0) {
+      received += stream->readBytes(dest + received, min(ready, expected - received));
+    } else {
+      delay(1);
     }
   }
   http.end();
 
-  if (received != BIN_SIZE) {
-    Serial.printf("[image] Expected %d bytes, got %d\n", BIN_SIZE, received);
+  if (received != expected) {
+    Serial.printf("[image] Expected %d bytes, got %d\n", expected, received);
     return false;
   }
   return true;
 }
 
-void showImage() {
+// Full (fast) refresh. Also stores the image as the "previous" frame that the
+// next partial refresh compares against.
+void showFull(const uint8_t* img) {
   EPD_Init_Fast(Fast_Seconds_1_5s);
-  EPD_Display_Fast(pixelBuf);
+  EPD_WriteRAM(0x26, img);
+  EPD_Display_Fast(img);
+}
+
+// Partial refresh: only pixels that differ from the previous frame are driven,
+// with no black-white flash.
+void showPart(const uint8_t* img) {
+  EPD_Display_Part_Full(img);
+  EPD_WriteRAM(0x26, img);
+}
+
+void startMemory(int frames) {
+  frameCount = frames;
+  showFull(frameBuf[0]);
+  seqPos = 0;
+  stepsSinceClean = 0;
+  timedSteps = 0;
+  if (frameCount > 1) {
+    playing = true;
+    playStart = lastFrameAt = millis();
+    Serial.printf("[display] Playing %d frames\n", frameCount);
+  } else {
+    playing = false;
+    EPD_Sleep();
+  }
+}
+
+void stepFlipbook() {
+  seqPos = (seqPos + 1) % (int)sizeof(PING_PONG);
+  const uint8_t frame = PING_PONG[seqPos] % frameCount;
+
+  unsigned long t0 = millis();
+  bool clean = ++stepsSinceClean >= CLEAN_EVERY;
+  if (clean) {
+    showFull(frameBuf[frame]);
+    stepsSinceClean = 0;
+  } else {
+    showPart(frameBuf[frame]);
+  }
+  if (timedSteps < 12 || clean) {   // report how fast the panel really goes
+    Serial.printf("[display] frame %d, %s refresh %lu ms\n", frame + 1, clean ? "full" : "partial", millis() - t0);
+    timedSteps++;
+  }
+}
+
+void restOnFirstFrame() {
+  playing = false;
+  showFull(frameBuf[0]);
   EPD_Sleep();
+  Serial.println("[display] Resting on frame 1.");
 }
 
 // ── SETUP / LOOP ──────────────────────────────────────────────────────────────
@@ -164,15 +240,32 @@ void loop() {
     return;
   }
 
-  long currentId = -1;
-  if (fetchStatus(currentId) && currentId != lastSeenId) {
-    Serial.printf("[poll] New memory (id=%ld), fetching...\n", currentId);
-    if (fetchImage()) {
-      showImage();
-      lastSeenId = currentId;
-      Serial.println("[display] Updated.");
+  unsigned long now = millis();
+
+  if (lastPollAt == 0 || now - lastPollAt >= POLL_INTERVAL_MS) {
+    lastPollAt = now;
+    long currentId = -1;
+    int frames = 1;
+    if (fetchStatus(currentId, frames) && currentId != lastSeenId) {
+      frames = constrain(frames, 1, MAX_FRAMES);
+      Serial.printf("[poll] New memory (id=%ld, %d frames), fetching...\n", currentId, frames);
+      const char* path = frames > 1 ? "/generated/latest-frames.bin" : "/generated/latest-eink.bin";
+      if (fetchFrames(path, frames)) {
+        startMemory(frames);
+        lastSeenId = currentId;
+        Serial.println("[display] Updated.");
+      }
     }
   }
 
-  delay(POLL_INTERVAL_MS);
+  if (playing) {
+    if (millis() - playStart >= PLAY_MS) {
+      restOnFirstFrame();
+    } else if (millis() - lastFrameAt >= FRAME_MS) {
+      lastFrameAt = millis();
+      stepFlipbook();
+    }
+  }
+
+  delay(10);
 }
