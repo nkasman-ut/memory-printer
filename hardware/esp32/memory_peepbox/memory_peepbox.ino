@@ -81,6 +81,64 @@ void showImage() {
 
 // ── SETUP / LOOP ──────────────────────────────────────────────────────────────
 
+const char* wifiStatusName(wl_status_t s) {
+  switch (s) {
+    case WL_IDLE_STATUS:     return "idle";
+    case WL_NO_SSID_AVAIL:   return "network not found (name wrong, or not on 2.4 GHz)";
+    case WL_CONNECT_FAILED:  return "connect failed (password wrong?)";
+    case WL_CONNECTION_LOST: return "connection lost";
+    case WL_DISCONNECTED:    return "disconnected (still trying, or password wrong)";
+    case WL_CONNECTED:       return "connected";
+    default:                 return "unknown";
+  }
+}
+
+// Say whether the configured network is visible, and on what channel and signal.
+// The ESP32 only sees 2.4 GHz networks.
+void reportTargetNetwork() {
+  int n = WiFi.scanNetworks();
+  bool found = false;
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) == WIFI_SSID) {
+      found = true;
+      Serial.printf("[wifi] Sees \"%s\" on channel %d, signal %d dBm\n",
+                    WIFI_SSID, WiFi.channel(i), WiFi.RSSI(i));
+    }
+  }
+  if (!found) {
+    Serial.printf("[wifi] \"%s\" not visible among %d networks (2.4 GHz only)\n", WIFI_SSID, n);
+    // Point at likely candidates: same first 3 letters (a router's 2.4 GHz twin), or hidden.
+    String prefix = String(WIFI_SSID).substring(0, 3);
+    for (int i = 0; i < n; i++) {
+      String name = WiFi.SSID(i);
+      if (name.length() == 0 || name.startsWith(prefix)) {
+        Serial.printf("[wifi]   candidate: \"%s\" channel %d, signal %d dBm\n",
+                      name.length() ? name.c_str() : "(hidden)", WiFi.channel(i), WiFi.RSSI(i));
+      }
+    }
+  }
+  WiFi.scanDelete();
+}
+
+// Keep trying, and say why it is failing instead of printing dots.
+void connectWifi() {
+  WiFi.mode(WIFI_STA);
+  reportTargetNetwork();
+  for (int attempt = 1; WiFi.status() != WL_CONNECTED; attempt++) {
+    Serial.printf("[wifi] Joining \"%s\" (attempt %d)\n", WIFI_SSID, attempt);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) {
+      delay(500);
+      if (i % 10 == 9) Serial.printf("[wifi] %s\n", wifiStatusName(WiFi.status()));
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.disconnect();
+      delay(1000);
+      reportTargetNetwork();
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(500);
@@ -93,13 +151,9 @@ void setup() {
   EPD_Clear();
   EPD_Sleep();
 
-  Serial.printf("Connecting to %s", WIFI_SSID);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.printf("\nConnected — %s\n", WiFi.localIP().toString().c_str());
+  connectWifi();
+  Serial.printf("[wifi] Connected, board IP %s, server %s\n",
+                WiFi.localIP().toString().c_str(), SERVER_BASE);
 }
 
 void loop() {
